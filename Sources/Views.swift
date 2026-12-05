@@ -379,18 +379,25 @@ struct StatusIndicator: View {
     }
 }
 
+@MainActor
+enum Indicators {
+    /// `snapshot` sets this: ImageRenderer can't draw Core Animation layers, so draw a still frame.
+    static var renderStatically = false
+}
+
 /// A rotating, breathing eight-point asterisk.
 struct Spinner: View {
     let color: Color
     let lineWidth: CGFloat
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
+        if Indicators.renderStatically {
             Starburst()
                 .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .rotationEffect(.radians((t * 2.4).truncatingRemainder(dividingBy: 2 * .pi)))
-                .scaleEffect(0.84 + 0.16 * (0.5 + 0.5 * sin(t * 4.2)))
+                .rotationEffect(.degrees(12))
+                .scaleEffect(0.92)
+        } else {
+            LayerIndicator(kind: .spinner(lineWidth: lineWidth), color: NSColor(color))
         }
     }
 }
@@ -416,15 +423,139 @@ struct Pulse: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
+        if Indicators.renderStatically {
             ZStack {
-                Circle()
-                    .stroke(color, lineWidth: 1.5)
-                    .scaleEffect(0.45 + phase * 0.6)
-                    .opacity(1 - phase)
+                Circle().stroke(color, lineWidth: 1.5).scaleEffect(0.75).opacity(0.5)
                 Circle().fill(color).scaleEffect(0.52)
             }
+        } else {
+            LayerIndicator(kind: .pulse, color: NSColor(color))
+        }
+    }
+}
+
+/// Hosts the spinner/pulse as Core Animation layers. The window server runs the animation,
+/// so the app itself doesn't wake up or redraw every frame, and a hidden window costs nothing.
+struct LayerIndicator: NSViewRepresentable {
+    enum Kind: Equatable {
+        case spinner(lineWidth: CGFloat)
+        case pulse
+    }
+
+    let kind: Kind
+    let color: NSColor
+
+    func makeNSView(context: Context) -> IndicatorView { IndicatorView(kind: kind, color: color) }
+
+    func updateNSView(_ view: IndicatorView, context: Context) {
+        view.kind = kind
+        view.color = color
+    }
+}
+
+final class IndicatorView: NSView {
+    var kind: LayerIndicator.Kind { didSet { if kind != oldValue { rebuild() } } }
+    var color: NSColor { didSet { if color != oldValue { rebuild() } } }
+
+    private let breathe = CALayer()      // spinner: scales in and out
+    private let shape = CAShapeLayer()   // spinner: the asterisk · pulse: the expanding ring
+    private let dot = CAShapeLayer()     // pulse: the solid centre
+
+    init(kind: LayerIndicator.Kind, color: NSColor) {
+        self.kind = kind
+        self.color = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.addSublayer(breathe)
+        breathe.addSublayer(shape)
+        breathe.addSublayer(dot)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // Clicks, hover and drags belong to the SwiftUI view underneath.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        rebuild()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        rebuild()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        rebuild()
+    }
+
+    private func rebuild() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let scale = window?.backingScaleFactor ?? 2
+        for l in [breathe, shape, dot] {
+            l.contentsScale = scale
+            l.frame = bounds
+        }
+        let cg = color.cgColor
+
+        switch kind {
+        case .spinner(let lineWidth):
+            shape.path = Starburst().path(in: bounds).cgPath
+            shape.fillColor = nil
+            shape.strokeColor = cg
+            shape.lineWidth = lineWidth
+            shape.lineCap = .round
+            shape.opacity = 1
+            dot.path = nil
+            if shape.animation(forKey: "spin") == nil {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = -2 * Double.pi              // clockwise
+                spin.duration = 2 * .pi / 2.4
+                spin.repeatCount = .infinity
+                shape.add(spin, forKey: "spin")
+            }
+            if breathe.animation(forKey: "breathe") == nil {
+                let b = CABasicAnimation(keyPath: "transform.scale")
+                b.fromValue = 0.84
+                b.toValue = 1.0
+                b.duration = .pi / 4.2
+                b.autoreverses = true
+                b.repeatCount = .infinity
+                b.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                breathe.add(b, forKey: "breathe")
+            }
+            shape.removeAnimation(forKey: "ring")
+
+        case .pulse:
+            shape.path = CGPath(ellipseIn: bounds, transform: nil)
+            shape.fillColor = nil
+            shape.strokeColor = cg
+            shape.lineWidth = 1.5
+            let r = bounds.width * 0.26
+            dot.path = CGPath(ellipseIn: CGRect(x: bounds.midX - r, y: bounds.midY - r, width: 2 * r, height: 2 * r),
+                              transform: nil)
+            dot.fillColor = cg
+            if shape.animation(forKey: "ring") == nil {
+                let grow = CABasicAnimation(keyPath: "transform.scale")
+                grow.fromValue = 0.45
+                grow.toValue = 1.05
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                let ring = CAAnimationGroup()
+                ring.animations = [grow, fade]
+                ring.duration = 1.4
+                ring.repeatCount = .infinity
+                shape.add(ring, forKey: "ring")
+            }
+            shape.removeAnimation(forKey: "spin")
+            breathe.removeAnimation(forKey: "breathe")
         }
     }
 }

@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 enum Snapshot {
     static func render(to dir: String) {
+        Indicators.renderStatically = true
         let now = Date().timeIntervalSince1970
         func rec(_ id: String, _ status: SessionStatus, _ cwd: String, _ detail: String,
                  since: Double, prompt: String = "", duration: Double? = nil, seen: Bool = false) -> SessionRecord {
